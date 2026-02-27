@@ -1,0 +1,37 @@
+BossGroup只负责处理连接事件有自己单独的epoll_fd
+
+问：channelRead()会不会存在并发问题？已知客户端可以多次写入数据，那服务端的一个socket在某一时刻会不会并发出现channelRead()事件导致数据被错乱读取？
+Netty的核心理念：同一个NettyChannel的事件不能并发执行
+每一个请求都会被分配给一个Channel，而同一个Channel又只会在一个EventLoop下
+因此同一个Channel的各种事件或者在同一个EventLoop下的不同Channel中的各种事件一定会在EventLoop排队串行执行，
+而不同EventLoop下的不同Channel则是没有任何关系，在两个不同线程中排队执行
+Channel级别无并发
+EventLoop级别无并发
+EventLoop之间才有并发，
+注意：
+一个Handler被加到了多个Channel，而这些Channel又属于不同EventLoop，那这个Handler的方法是会被多线程并发调用的
+这时就必须自己保证线程安全。
+
+ctx.write()并不是向socket发送数据，而是把数据像ChannelPip中传递，执行那些outBoundHandler的处理过程，把数据准备好放到内存缓冲区，
+当ctx.flush()的时候才会真正的往socket中写入数据
+
+当处于EventLoop中执行ctx.write()和ctx.flush()的时候，他们都是都是同步非阻塞的，但如果在其他线程中执行ctx.write()和ctx.flush()，
+就会进入EventLoop事件中排队，为了避免并发问题
+
+ctx.flush() 会在 EventLoop 线程中同步触发一次非阻塞 socket 写入，尝试将ChannelOutBoundBuffer中所有已经flush的数据全部写入，
+如果一次不能写完的话，netty会使用epoll_ctl()事件注册监听EPOLLOUT事件，然后再epoll_wait()中捕获到EPOLLOUT事件继续将
+ChannelOutBoundBuffer剩余的已flush的数据写入，直到所有ChannelOutBoundBuffer剩余的已flush数据写完了才会取消监听EPOLLOUT事件
+取消监听后如果ChannelOutBoundBuffer又有数据被flush，继续循环次过程
+
+serverChannelHandler.channelRegistered()serverChannelHandler.channelActive()触发时机：
+当BossGroup 的 EventLoop 执行 register(serverChannel)的时候会调用pipeline中所有handler的channelRegistered，当bind()
+方法调用后触发pipeline中所有的handler的channelActive()方法
+
+serverChannel.channelRead()的触发机制：
+类比之前NIO多路复用机制，每一次epoll_wait拿到的事件中发现是EPOLL_IN事件并且fd是那个处理连接的server_fd，
+就可以断定这是一个连接事件，就会触发BossGroup的ServerChannelHandler.channelRead()方法触发时机
+对于一个socket连接来说，BossGroup的handler的channelRead()只会触发一次
+
+
+
+
